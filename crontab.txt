@@ -1,0 +1,16 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/bin:/sbin:/bin
+MAILTO=""
+
+SAT_CERT_FILE=/etc/sat-iteknia-credenciales/efirma.cer
+SAT_KEY_FILE=/etc/sat-iteknia-credenciales/efirma.key
+SAT_PASSWORD_FILE=/etc/sat-iteknia-credenciales/clave.txt
+
+# 05:00 - Solicitar CFDIs y Metadata de hace 4 días (ventana de 72 hrs superada)
+0 5 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /bin/bash -c 'cd /var/www/sat-iteknia && umask 077 && FECHA=$(TZ=America/Mexico_City date -d "4 days ago" +\%Y-\%m-\%d) && SAT_CERT_FILE=/etc/sat-iteknia-credenciales/efirma.cer SAT_KEY_FILE=/etc/sat-iteknia-credenciales/efirma.key SAT_PASSWORD_FILE=/etc/sat-iteknia-credenciales/clave.txt .venv/bin/python sat_cli.py solicitar --desde "$FECHA" --hasta "$FECHA"' >> /var/log/sat-iteknia.log 2>&1
+
+# 06:00, 10:00, 14:00, 16:00 - Descargar pendientes (seguir), extraer al NAS y actualizar JSON del chat
+0 6,10,14,16 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /bin/bash -c 'cd /var/www/sat-iteknia && umask 077 && AYER=$(TZ=America/Mexico_City date -d "5 days ago" +\%Y-\%m-\%d) && HOY=$(TZ=America/Mexico_City date -d "4 days ago" +\%Y-\%m-\%d) && timeout -k 15s 40m .venv/bin/python sat_cli.py seguir; .venv/bin/python extraer_xml_nas.py --fecha "$AYER"; .venv/bin/python extraer_xml_nas.py --fecha "$HOY"; .venv/bin/python sat_cli.py reporte --desde "$HOY" --hasta "$HOY" --salida datos/reporte-marisol.json' >> /var/log/sat-iteknia.log 2>&1
+
+# 08:00 - Generar reporte JSON (Hoy - 4 días), armar Excel y enviarlo por correo
+0 8 * * * { cd /var/www/sat-iteknia && umask 077 && FECHA=$(TZ=America/Mexico_City date -d "4 days ago" +\%Y-\%m-\%d) && .venv/bin/python sat_cli.py reporte --desde "$FECHA" --hasta "$FECHA" --salida datos/reporte-marisol.json && set -a && source /etc/sat-iteknia-credenciales/smtp.env && set +a && .venv/bin/python enviar_reporte.py --fecha "$FECHA"; } >> /var/log/sat-iteknia.log 2>&1

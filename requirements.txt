@@ -1,0 +1,2 @@
+# Dependencia directa del piloto. Python 3.12.
+satcfdi==26.10.0

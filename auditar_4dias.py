@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Audita Hoy - 4 días en carpeta temporal vs NAS y envía correo diario CON/SIN VARIACION."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import smtplib
+import ssl
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime, timedelta
+from email.message import EmailMessage
+from html import escape as html_escape
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from paquetes import uuid_xml
+
+ZONA = ZoneInfo("America/Mexico_City")
+PUNTO_MONTAJE = Path("/mnt/nas-contabilidad")
+DESTINO_ITEKNIA = PUNTO_MONTAJE / "DESCARGAS" / "ITEKNIA"
+FECHA_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+
+
+def extraer_fecha_bytes(contenido: bytes) -> tuple[str, str, str] | None:
+    """Extrae (aaaa, mm, dd) desde Fecha o FechaTimbrado del XML en memoria."""
+    try:
+        raiz = ET.fromstring(contenido)
+    except Exception:
+        return None
+
+    candidatos = [raiz.attrib.get("Fecha") or raiz.attrib.get("fecha") or ""]
+    for elem in raiz.iter():
+        if elem.tag.endswith("TimbreFiscalDigital"):
+            candidatos.append(elem.attrib.get("FechaTimbrado") or "")
+            break
+
+    for valor in candidatos:
+        m = FECHA_RE.match(valor.strip())
+        if m:
+            return m.group(1), m.group(2), m.group(3)
+    return None
+
+
+def obtener_uuids_de_zips(
+    carpeta_paquetes: Path, periodo: str, lado: str
+) -> dict[str, tuple[str, bytes]]:
+    """Devuelve {UUID_UPPER: (nombre_original, bytes_xml)} de los ZIP descargados."""
+    dir_xml_zips = carpeta_paquetes / periodo / lado / "xml"
+    encontrados: dict[str, tuple[str, bytes]] = {}
+    if not dir_xml_zips.is_dir():
+        print(f"ADVERTENCIA: no existe {dir_xml_zips}", file=sys.stderr)
+        return encontrados
+
+    for ruta_zip in sorted(dir_xml_zips.rglob("*.zip")):
+        try:
+            with zipfile.ZipFile(ruta_zip, "r") as zf:
+                for miembro in zf.infolist():
+                    if miembro.is_dir() or not miembro.filename.lower().endswith(".xml"):
+                        continue
+                    contenido = zf.read(miembro.filename)
+                    uid = uuid_xml(contenido).upper()
+                    if not uid:
+                        continue
+                    encontrados[uid] = (miembro.filename, contenido)
+        except zipfile.BadZipFile:
+            print(f"ADVERTENCIA: ZIP ilegible {ruta_zip}", file=sys.stderr)
+            continue
+    return encontrados
+
+
+def obtener_uuids_en_nas(fecha_iso: str, lado_nas: str) -> tuple[set[str], Path]:
+    """Obtiene los UUID ya presentes en la NAS para una fecha YYYY-MM-DD."""
+    aaaa, mm, dd = fecha_iso.split("-")
+    carpeta_dia = DESTINO_ITEKNIA / lado_nas / aaaa / mm / dd
+    carpeta_mes = DESTINO_ITEKNIA / lado_nas / aaaa / mm
+    uuids: set[str] = set()
+
+    if carpeta_dia.is_dir():
+        for xml in sorted(carpeta_dia.glob("*.xml")):
+            try:
+                uid = uuid_xml(xml.read_bytes()).upper()
+                if uid:
+                    uuids.add(uid)
+            except Exception:
+                continue
+
+    if carpeta_mes.is_dir():
+        for xml in sorted(carpeta_mes.glob("*.xml")):
+            try:
+                contenido = xml.read_bytes()
+                if extraer_fecha_bytes(contenido) != (aaaa, mm, dd):
+                    continue
+                uid = uuid_xml(contenido).upper()
+                if uid:
+                    uuids.add(uid)
+            except Exception:
+                continue
+
+    return uuids, carpeta_dia
+
+
+def enviar_correo_variacion(asunto: str, html: str, texto_plano: str) -> bool:
+    host = os.environ["SMTP_HOST"]
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    user = os.environ["SMTP_USER"]
+    password = os.environ["SMTP_PASS"]
+    destinatarios = [c.strip() for c in os.environ["SMTP_TO"].split(",") if c.strip()]
+
+    msg = EmailMessage()
+    msg["Subject"] = asunto
+    msg["From"] = user
+    msg["To"] = ", ".join(destinatarios)
+    msg.set_content(texto_plano)
+    msg.add_alternative(html, subtype="html")
+
+    contexto = ssl.create_default_context()
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, context=contexto, timeout=30) as server:
+                server.login(user, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as server:
+                server.starttls(context=contexto)
+                server.login(user, password)
+                server.send_message(msg)
+    except smtplib.SMTPException as e:
+        print(f"ERROR enviando correo: {e}", file=sys.stderr)
+        return False
+    return True
+
+
+def _preparar_directorio_temp(ruta: Path) -> None:
+    ruta.mkdir(parents=True, exist_ok=True)
+    os.chmod(ruta, 0o700)
+
+
+def main() -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(
+        description="Compara descarga temporal de Hoy-4 contra NAS y envía correo diario."
+    )
+    parser.add_argument("--fecha", help="Fecha YYYY-MM-DD a auditar (default: Hoy - 4 días)")
+    parser.add_argument("--datos-temp", type=Path, default=Path("datos/auditoria_4d_temp"))
+    parser.add_argument("--salida-json", type=Path, default=Path("datos/ultima-comparacion-4d.json"))
+    parser.add_argument(
+        "--sin-descarga",
+        action="store_true",
+        help="Usa lo ya descargado en --datos-temp sin llamar al SAT",
+    )
+    parser.add_argument(
+        "--no-email",
+        action="store_true",
+        help="No envía correo (útil para pruebas)",
+    )
+    args = parser.parse_args()
+
+    if not args.no_email:
+        faltantes = [
+            k for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASS", "SMTP_TO") if k not in os.environ
+        ]
+        if faltantes:
+            print(f"ERROR: faltan variables SMTP: {faltantes}", file=sys.stderr)
+            return 1
+
+    if not os.path.ismount(PUNTO_MONTAJE) or not DESTINO_ITEKNIA.is_dir():
+        print("ERROR: NAS no montada o ruta destino inexistente.", file=sys.stderr)
+        return 1
+
+    fecha_obj = (
+        datetime.strptime(args.fecha, "%Y-%m-%d").date()
+        if args.fecha
+        else (datetime.now(ZONA).date() - timedelta(days=4))
+    )
+    fecha_str = fecha_obj.isoformat()
+    periodo = f"{fecha_str}_{fecha_str}"
+
+    base_dir = Path(__file__).resolve().parent
+    python_bin = base_dir / ".venv" / "bin" / "python"
+    cli_bin = base_dir / "sat_cli.py"
+
+    env_sat = os.environ.copy()
+    env_sat.setdefault("SAT_CERT_FILE", "/etc/sat-iteknia-credenciales/efirma.cer")
+    env_sat.setdefault("SAT_KEY_FILE", "/etc/sat-iteknia-credenciales/efirma.key")
+    env_sat.setdefault("SAT_PASSWORD_FILE", "/etc/sat-iteknia-credenciales/clave.txt")
+
+    if not args.sin_descarga and args.datos_temp.exists():
+        shutil.rmtree(args.datos_temp, ignore_errors=True)
+    _preparar_directorio_temp(args.datos_temp)
+
+    if not args.sin_descarga:
+        r_sol = subprocess.run(
+            [
+                str(python_bin),
+                str(cli_bin),
+                "--datos",
+                str(args.datos_temp),
+                "solicitar",
+                "--desde",
+                fecha_str,
+                "--hasta",
+                fecha_str,
+            ],
+            cwd=str(base_dir),
+            env=env_sat,
+            check=False,
+        )
+        if r_sol.returncode not in (0, 2):
+            print(
+                f"ERROR: falló 'solicitar' (código {r_sol.returncode}). No se envía correo.",
+                file=sys.stderr,
+            )
+            return 2
+
+        r_seg = subprocess.run(
+            [str(python_bin), str(cli_bin), "--datos", str(args.datos_temp), "seguir"],
+            cwd=str(base_dir),
+            env=env_sat,
+            check=False,
+        )
+        if r_seg.returncode not in (0, 2):
+            print(
+                f"ERROR: falló 'seguir' (código {r_seg.returncode}). No se envía correo.",
+                file=sys.stderr,
+            )
+            return 2
+        if r_seg.returncode == 2:
+            print(
+                "ADVERTENCIA: 'seguir' terminó con código 2 (algún flujo sigue pendiente/en cola); "
+                "se comparará con lo descargado hasta ahora.",
+                file=sys.stderr,
+            )
+
+    mapa_lados = {"emitidos": "EMITIDOS", "recibidos": "RECIBIDOS"}
+    filas_html: list[str] = []
+    detalle_lados: dict[str, dict] = {}
+    hay_variacion = False
+
+    for lado_sat, lado_nas in mapa_lados.items():
+        xmls_sat = obtener_uuids_de_zips(args.datos_temp / "paquetes", periodo, lado_sat)
+        uuids_sat = set(xmls_sat.keys())
+        uuids_nas, carpeta_dia = obtener_uuids_en_nas(fecha_str, lado_nas)
+
+        nuevos = sorted(uuids_sat - uuids_nas)
+        ausentes_en_sat = sorted(uuids_nas - uuids_sat)
+
+        copiados_nas = 0
+        if nuevos:
+            carpeta_dia.mkdir(parents=True, exist_ok=True)
+            for uid in nuevos:
+                nombre_original, contenido = xmls_sat[uid]
+                nombre = Path(nombre_original).name
+                if not nombre or nombre in (".", ".."):
+                    nombre = f"{uid}.xml"
+                destino_xml = carpeta_dia / nombre
+
+                if destino_xml.exists() and destino_xml.stat().st_size > 0:
+                    continue
+                destino_xml.write_bytes(contenido)
+                copiados_nas += 1
+
+        if nuevos or ausentes_en_sat:
+            hay_variacion = True
+
+        detalle_lados[lado_sat] = {
+            "total_sat": len(uuids_sat),
+            "total_nas": len(uuids_nas),
+            "nuevos_en_sat": nuevos,
+            "ausentes_en_sat": ausentes_en_sat,
+            "copiados_a_nas": copiados_nas,
+        }
+
+        filas_html.append(
+            "<tr>"
+            f"<td>{lado_sat.capitalize()}</td>"
+            f"<td>{len(uuids_sat)}</td>"
+            f"<td>{len(uuids_nas)}</td>"
+            f"<td>{len(nuevos)}</td>"
+            f"<td>{len(ausentes_en_sat)}</td>"
+            f"<td>{copiados_nas}</td>"
+            "</tr>"
+        )
+
+    etiqueta_variacion = "CON VARIACION" if hay_variacion else "SIN VARIACION"
+    asunto = f"[SAT Iteknia] {etiqueta_variacion} — Comparación 4 días ({fecha_str})"
+
+    bloques_uuids = ""
+    for lado_sat, info in detalle_lados.items():
+        if info["nuevos_en_sat"] or info["ausentes_en_sat"]:
+            bloques_uuids += f"<h4>{lado_sat.capitalize()}</h4><ul>"
+            for u in info["nuevos_en_sat"]:
+                bloques_uuids += f"<li><b>Nuevo en SAT (subir al sistema):</b> {html_escape(u)}</li>"
+            for u in info["ausentes_en_sat"]:
+                bloques_uuids += (
+                    f"<li><b>En NAS pero no en descarga de SAT (verificar):</b> {html_escape(u)}</li>"
+                )
+            bloques_uuids += "</ul>"
+
+    generado_en = datetime.now(ZONA).isoformat()
+    html = f"""
+    <html><body style="font-family: Arial, sans-serif; color: #222;">
+      <h3>Auditoría de Variaciones (4 días) — {etiqueta_variacion}</h3>
+      <p><b>Fecha auditada:</b> {fecha_str}<br>
+      <b>Generado:</b> {generado_en}</p>
+      <table border="1" cellpadding="6" cellspacing="0" style="border-collapse: collapse; font-size: 13px;">
+        <thead style="background-color: #f0f0f0;">
+          <tr>
+            <th>Flujo</th>
+            <th>XML en SAT (Temp)</th>
+            <th>XML en NAS</th>
+            <th>Nuevos (Subir)</th>
+            <th>En NAS (no en descarga)</th>
+            <th>Copiados a NAS</th>
+          </tr>
+        </thead>
+        <tbody>{''.join(filas_html)}</tbody>
+      </table>
+      {bloques_uuids or "<p>No se encontraron variaciones respecto a lo almacenado en la NAS.</p>"}
+    </body></html>
+    """
+    texto_plano = f"Auditoría 4 días ({fecha_str}) - {etiqueta_variacion}. Generado: {generado_en}"
+
+    args.salida_json.parent.mkdir(parents=True, exist_ok=True)
+    args.salida_json.write_text(
+        json.dumps(
+            {
+                "fecha_auditada": fecha_str,
+                "generado": generado_en,
+                "resultado": etiqueta_variacion,
+                "hay_variacion": hay_variacion,
+                "flujos": detalle_lados,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    if not args.no_email:
+        if not enviar_correo_variacion(asunto, html, texto_plano):
+            return 3
+
+    print(f"Auditoría 4 días completada ({etiqueta_variacion}) para {fecha_str}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
