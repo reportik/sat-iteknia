@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Genera Excel de conciliación SAT y lo envía por correo a Marisol."""
 import argparse
+import html
 import json
 import os
 import smtplib
@@ -81,7 +82,7 @@ def construir_excel(reporte: dict, estado: dict, datos_dir: Path, salida_xlsx: P
     return claves, "\n".join(filas_html)
 
 
-def enviar_correo(asunto: str, html: str, adjunto: Path):
+def enviar_correo(asunto: str, html: str, adjunto: Path, adjunto_variacion: Path | None = None):
     host = os.environ["SMTP_HOST"]
     port = int(os.environ.get("SMTP_PORT", "587"))
     user = os.environ["SMTP_USER"]
@@ -101,6 +102,13 @@ def enviar_correo(asunto: str, html: str, adjunto: Path):
         subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=adjunto.name,
     )
+    if adjunto_variacion and adjunto_variacion.exists():
+        msg.add_attachment(
+            adjunto_variacion.read_bytes(),
+            maintype="application",
+            subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=adjunto_variacion.name,
+        )
 
     contexto = ssl.create_default_context()
     if port == 465:
@@ -114,11 +122,69 @@ def enviar_correo(asunto: str, html: str, adjunto: Path):
             server.send_message(msg)
 
 
+def construir_seccion_variacion(ruta_json: Path) -> tuple[str, str]:
+    """Devuelve (bloque_html, etiqueta) si existe una variación registrada."""
+    if not ruta_json.exists():
+        return "", ""
+
+    try:
+        auditoria = json.loads(ruta_json.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return f'<p style="color:#a00"><b>No fue posible leer la auditoría:</b> {html.escape(str(exc))}</p>', "CON INCIDENCIA"
+
+    if not auditoria.get("hay_variacion"):
+        return "", "SIN VARIACION"
+
+    filas = []
+    bloques = []
+    for lado, info in auditoria.get("flujos", {}).items():
+        nuevos = info.get("nuevos_en_sat", [])
+        ausentes = info.get("ausentes_en_sat", [])
+        if not nuevos and not ausentes:
+            continue
+
+        filas.append(
+            "<tr>"
+            f"<td>{html.escape(lado.capitalize())}</td>"
+            f"<td>{info.get('total_sat', 0)}</td>"
+            f"<td>{info.get('total_nas', 0)}</td>"
+            f"<td>{len(nuevos)}</td>"
+            f"<td>{len(ausentes)}</td>"
+            f"<td>{info.get('copiados_a_nas', 0)}</td>"
+            "</tr>"
+        )
+
+        detalles = [f"<h4>{html.escape(lado.capitalize())}</h4><ul>"]
+        for uuid in nuevos:
+            detalles.append(f"<li><b>Nuevo en SAT (subir al sistema):</b> {html.escape(uuid)}</li>")
+        for uuid in ausentes:
+            detalles.append(f"<li><b>En NAS pero no en descarga de SAT (verificar):</b> {html.escape(uuid)}</li>")
+        detalles.append("</ul>")
+        bloques.append("".join(detalles))
+
+    fecha = html.escape(str(auditoria.get("fecha_auditada", "")))
+    bloque = f"""
+      <hr>
+      <h3>Auditoría de Variaciones (4 días) — CON VARIACION</h3>
+      <p><b>Fecha auditada:</b> {fecha}</p>
+      <table border="1" cellpadding="6" cellspacing="0" style="border-collapse: collapse; font-size: 13px;">
+        <thead style="background-color:#f0f0f0;"><tr>
+          <th>Flujo</th><th>XML en SAT</th><th>XML en NAS</th>
+          <th>Nuevos</th><th>En NAS no descargados</th><th>Copiados</th>
+        </tr></thead>
+        <tbody>{''.join(filas)}</tbody>
+      </table>
+      {''.join(bloques)}
+    """
+    return bloque, "CON VARIACION"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--datos", type=Path, default=Path("datos"))
     parser.add_argument("--reporte", type=Path, default=Path("datos/reporte-marisol.json"))
     parser.add_argument("--fecha", help="Fecha YYYY-MM-DD específica a reportar")
+    parser.add_argument("--auditoria", action="store_true", help="Incluir resultados de auditoría")
     args = parser.parse_args()
 
     if not args.reporte.exists():
@@ -145,6 +211,12 @@ def main():
     claves, tabla_html = construir_excel(reporte, estado, args.datos, salida_xlsx, periodo_filtro)
     titulo_periodo = claves[-1] if claves else "Sin períodos"
 
+    bloque_variacion = ""
+    etiqueta_variacion = ""
+    if args.auditoria:
+        ruta_auditoria = args.datos / "ultima-comparacion-4d.json"
+        bloque_variacion, etiqueta_variacion = construir_seccion_variacion(ruta_auditoria)
+
     html = f"""
     <html><body style="font-family: Arial, sans-serif; color: #222;">
       <h3>Reporte Diario de Descarga y Conciliación SAT — Grupo Iteknia</h3>
@@ -157,9 +229,12 @@ def main():
         <tbody>{tabla_html}</tbody>
       </table>
       <p style="font-size: 12px; color: #555;">Se adjunta el detalle por UUID en Excel.</p>
+      {bloque_variacion}
     </body></html>
     """
-    enviar_correo(f"[SAT Iteknia] Conciliación CFDI ({titulo_periodo})", html, salida_xlsx)
+
+    sufijo = f" — {etiqueta_variacion}" if etiqueta_variacion in ("CON VARIACION", "CON INCIDENCIA") else ""
+    enviar_correo(f"[SAT Iteknia] Conciliación CFDI ({titulo_periodo}){sufijo}", html, salida_xlsx)
     print(f"Reporte enviado correctamente: {salida_xlsx}")
     return 0
 
