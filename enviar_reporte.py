@@ -82,7 +82,7 @@ def construir_excel(reporte: dict, estado: dict, datos_dir: Path, salida_xlsx: P
     return claves, "\n".join(filas_html)
 
 
-def enviar_correo(asunto: str, html: str, adjunto: Path, adjunto_variacion: Path | None = None):
+def enviar_correo(asunto: str, html: str, adjunto: Path):
     host = os.environ["SMTP_HOST"]
     port = int(os.environ.get("SMTP_PORT", "587"))
     user = os.environ["SMTP_USER"]
@@ -102,13 +102,6 @@ def enviar_correo(asunto: str, html: str, adjunto: Path, adjunto_variacion: Path
         subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=adjunto.name,
     )
-    if adjunto_variacion and adjunto_variacion.exists():
-        msg.add_attachment(
-            adjunto_variacion.read_bytes(),
-            maintype="application",
-            subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename=adjunto_variacion.name,
-        )
 
     contexto = ssl.create_default_context()
     if port == 465:
