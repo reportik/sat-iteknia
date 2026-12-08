@@ -15,6 +15,7 @@ if [[ -f "$PENDIENTE" ]] && TZ=America/Mexico_City .venv/bin/python -c \
   EXISTIO=1
 fi
 
+.venv/bin/python reintentar_inciertos.py
 timeout -k 15s 40m .venv/bin/python sat_cli.py seguir
 .venv/bin/python extraer_xml_nas.py --fecha "$AYER"
 .venv/bin/python extraer_xml_nas.py --fecha "$HOY"
