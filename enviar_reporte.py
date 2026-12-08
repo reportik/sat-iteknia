@@ -247,7 +247,6 @@ def main():
         <b>NOTA:</b> se realizará una revalidación de la variación a las <b>16:30</b> y se notificará posteriormente.
         Si en ese reintento no existen cambios y seguimos igual en el tema de la variación, se enviará igualmente un correo de confirmación.
       </p>
-      <p style="font-size: 12px; color: #555;"><b>Interpretación de ceros:</b> cuando el XML aparece como <b>XML_INCIERTO_404</b>, <b>XML_INCIERTO</b>, <b>SIN_XML_SAT</b> o <b>XML_DESCARGA_INCOMPLETA</b>, los contadores en cero indican que el paquete XML aún no estuvo disponible o no pudo conciliarse en ese momento; no significa que se haya auditado y confirmado cero comprobantes.</p>
       {bloque_variacion}
     </body></html>
     """
