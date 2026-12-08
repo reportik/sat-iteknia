@@ -40,24 +40,45 @@ def construir_excel(reporte: dict, estado: dict, datos_dir: Path, salida_xlsx: P
             sec = lados.get(lado)
             if not sec:
                 continue
-            resultado = sec.get("resultado", "pendiente").upper()
+            resultado = sec.get("resultado", "pendiente")
             conc = sec.get("conciliacion", {})
+            xml_sec = sec.get("xml", {})
+            estatus_xml = xml_sec.get("estatus_visible")
+            xml_no_conciliado = xml_sec.get("xml_no_conciliado") is True
+
+            if xml_no_conciliado:
+                resultado_visible = estatus_xml or (
+                    "XML_INCIERTO_404" if xml_sec.get("codigo") == "404" else "SIN_XML_SAT"
+                )
+                zeros_visible = "NO DISPONIBLE / NO CONCILIADO"
+                xml_vigentes = zeros_visible
+                meta_vigentes = zeros_visible
+                cancelados = zeros_visible
+                vigentes_sin_xml = zeros_visible
+                xml_sin_metadata = zeros_visible
+            else:
+                resultado_visible = resultado.upper()
+                xml_vigentes = conc.get("xml_vigentes", conc.get("xml_uuid", 0))
+                meta_vigentes = conc.get("vigentes", 0)
+                cancelados = conc.get("cancelados", 0)
+                vigentes_sin_xml = conc.get("vigentes_sin_xml", 0)
+                xml_sin_metadata = conc.get("xml_sin_metadata_vigente", 0)
 
             ws_resumen.append([
                 periodo,
                 lado.capitalize(),
-                resultado,
-                conc.get("xml_vigentes", conc.get("xml_uuid", 0)),
-                conc.get("vigentes", 0),
-                conc.get("cancelados", 0),
-                conc.get("vigentes_sin_xml", 0),
-                conc.get("xml_sin_metadata_vigente", 0),
+                resultado_visible,
+                xml_vigentes,
+                meta_vigentes,
+                cancelados,
+                vigentes_sin_xml,
+                xml_sin_metadata,
             ])
 
             filas_html.append(
-                f"<tr><td>{periodo}</td><td>{lado.capitalize()}</td><td><b>{resultado}</b></td>"
-                f"<td>{conc.get('xml_uuid', 0)}</td><td>{conc.get('vigentes', 0)}</td>"
-                f"<td>{conc.get('cancelados', 0)}</td><td>{conc.get('vigentes_sin_xml', 0)}</td></tr>"
+                f"<tr><td>{periodo}</td><td>{lado.capitalize()}</td><td><b>{resultado_visible}</b></td>"
+                f"<td>{xml_vigentes}</td><td>{meta_vigentes}</td>"
+                f"<td>{cancelados}</td><td>{vigentes_sin_xml}</td></tr>"
             )
 
             # Extraer UUIDs individuales si ambos paquetes están listos
@@ -222,6 +243,11 @@ def main():
         <tbody>{tabla_html}</tbody>
       </table>
       <p style="font-size: 12px; color: #555;">Se adjunta el detalle por UUID en Excel.</p>
+      <p style="background:#fff4cc; border-left:4px solid #f0ad4e; padding:10px;">
+        <b>NOTA:</b> se realizará una revalidación de la variación a las <b>16:30</b> y se notificará posteriormente.
+        Si en ese reintento no existen cambios y seguimos igual en el tema de la variación, se enviará igualmente un correo de confirmación.
+      </p>
+      <p style="font-size: 12px; color: #555;"><b>Interpretación de ceros:</b> cuando el XML aparece como <b>XML_INCIERTO_404</b>, <b>XML_INCIERTO</b>, <b>SIN_XML_SAT</b> o <b>XML_DESCARGA_INCOMPLETA</b>, los contadores en cero indican que el paquete XML aún no estuvo disponible o no pudo conciliarse en ese momento; no significa que se haya auditado y confirmado cero comprobantes.</p>
       {bloque_variacion}
     </body></html>
     """

@@ -441,9 +441,23 @@ def main() -> int:
 
     if not args.no_email:
         if pendiente:
+            if args.revalidar:
+                etiqueta_variacion = "CON INCIDENCIA"
+                asunto = f"[SAT Iteknia] {etiqueta_variacion} — Revalidación 16:30 ({fecha_str})"
+                html = f"""
+                <html><body style="font-family: Arial, sans-serif; color: #222;">
+                  <h3>Revalidación de Variaciones (4 días) — CON INCIDENCIA</h3>
+                  <p><b>Fecha auditada:</b> {fecha_str}<br><b>Generado:</b> {generado_en}</p>
+                  <p>La descarga/reconciliación sigue pendiente. Los ceros mostrados no significan
+                  que se haya confirmado la ausencia de comprobantes.</p>
+                </body></html>
+                """
+                texto_plano = f"Revalidación 16:30 pendiente para {fecha_str}. No se confirma variación ni cero comprobantes."
+                if not enviar_correo_variacion(asunto, html, texto_plano):
+                    return 3
             print(
-                f"AUDITORÍA pendiente: no se envía correo de variación para {fecha_str}; "
-                "se revalidará a las 16:30.",
+                f"AUDITORÍA pendiente: se registró la condición para {fecha_str}; "
+                "la revalidación continuará.",
                 file=sys.stderr,
             )
         elif hay_variacion:
@@ -453,7 +467,19 @@ def main() -> int:
             print(f"Auditoría 4 días completada y correo enviado ({etiqueta_variacion}) para {fecha_str}.")
         else:
             limpiar_pendiente(fecha_str)
-            print(f"Auditoría resuelta sin variación para {fecha_str}; no se envía correo.")
+            if args.revalidar:
+                asunto = f"[SAT Iteknia] SIN VARIACION — Revalidación 16:30 ({fecha_str})"
+                html = f"""
+                <html><body style="font-family: Arial, sans-serif; color: #222;">
+                  <h3>Revalidación de Variaciones (4 días) — SIN VARIACION</h3>
+                  <p><b>Fecha auditada:</b> {fecha_str}<br><b>Generado:</b> {generado_en}</p>
+                  <p>En el reintento de las 16:30 no existen cambios y seguimos igual sin variación.</p>
+                </body></html>
+                """
+                texto_plano = f"Revalidación 16:30 SIN VARIACION para {fecha_str}. No existen cambios."
+                if not enviar_correo_variacion(asunto, html, texto_plano):
+                    return 3
+            print(f"Auditoría resuelta sin variación para {fecha_str}; correo {'enviado' if args.revalidar else 'omitido'}.")
     else:
         print(f"Auditoría 4 días completada sin envío de correo ({etiqueta_variacion}) para {fecha_str}.")
         if not pendiente:

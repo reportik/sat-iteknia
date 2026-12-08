@@ -24,7 +24,13 @@ for f in "$DIR_APP"/*.py; do
 done
 
 # Archivos de configuración o texto en raíz (excluyendo .venv y datos)
-for f in "$DIR_APP"/*.sh "$DIR_APP"/*.env "$DIR_APP"/*.example; do
+for f in "$DIR_APP"/*.sh; do
+  [ -e "$f" ] || continue
+  chown "$USUARIO:$GRUPO" "$f"
+  chmod 0750 "$f"
+done
+
+for f in "$DIR_APP"/*.env "$DIR_APP"/*.example; do
   [ -e "$f" ] || continue
   chown "$USUARIO:$GRUPO" "$f"
   chmod 0640 "$f"

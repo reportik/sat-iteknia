@@ -263,12 +263,34 @@ class Control:
                                                   "codigo_solicitud", "esperados", "registros")
                              if k in item}
             seccion[tipo]["paquetes"] = len(item.get("paquetes", []))
+            if tipo == "xml":
+                fase = seccion[tipo].get("fase")
+                codigo_xml = seccion[tipo].get("codigo")
+                if fase == "incierto" and codigo_xml == "404":
+                    seccion[tipo]["estatus_visible"] = "XML_INCIERTO_404"
+                elif fase == "incierto":
+                    seccion[tipo]["estatus_visible"] = "XML_INCIERTO"
+                elif fase in {"nuevo", "pendiente", "descarga"}:
+                    seccion[tipo]["estatus_visible"] = "SIN_XML_SAT"
+                elif fase == "incidencia":
+                    seccion[tipo]["estatus_visible"] = "XML_DESCARGA_INCOMPLETA"
+                elif fase == "listo":
+                    seccion[tipo]["estatus_visible"] = "XML_LISTO"
+                if fase != "listo":
+                    seccion[tipo]["xml_no_conciliado"] = True
+        pendientes_xml = []
         for periodo, lados in salida["periodos"].items():
             for lado, seccion in lados.items():
+                xml = seccion.get("xml", {})
+                xml_pendiente = xml.get("xml_no_conciliado") is True
                 seccion["resultado"] = "pendiente"
+                if xml_pendiente:
+                    seccion["resultado"] = "xml_no_listo"
+                    pendientes_xml.append({"periodo": periodo, "lado": lado,
+                                            "estatus": xml.get("estatus_visible", "SIN_XML_SAT")})
                 if not all(seccion.get(tipo, {}).get("fase") == "listo" for tipo in ("xml", "meta")):
-                    if any(seccion.get(tipo, {}).get("fase") in {"incierto", "incidencia"}
-                           for tipo in ("xml", "meta")):
+                    if not xml_pendiente and any(seccion.get(tipo, {}).get("fase") in {"incierto", "incidencia"}
+                                                 for tipo in ("xml", "meta")):
                         seccion["resultado"] = "revisar"
                     continue
                 try:
@@ -283,6 +305,28 @@ class Control:
                     seccion["resultado"] = "revisar" if hay_diferencias(resumen) else "conciliado"
                 except Exception as exc:
                     seccion.update(resultado="revisar", error_local=type(exc).__name__)
+
+        indicador = self.raiz / "reporte-diario-pendiente.json"
+        periodos_salida = list(salida["periodos"])
+        if pendientes_xml:
+            fecha_reporte = periodos_salida[0].split("_", 1)[0] if periodos_salida else None
+            escribir(indicador, {
+                "fecha_reporte": fecha_reporte,
+                "pendiente": True,
+                "detectado_en": datetime.now(ZONA).isoformat(),
+                "flujos": pendientes_xml,
+            })
+        elif periodos_salida:
+            if indicador.exists():
+                try:
+                    estado_indicador = json.loads(indicador.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError):
+                    estado_indicador = {}
+                fecha_indicador = str(estado_indicador.get("fecha_reporte") or "")
+                fechas_salida = {str(x.split("_", 1)[0]) for x in periodos_salida}
+                if fecha_indicador and fecha_indicador in fechas_salida:
+                    indicador.unlink(missing_ok=True)
+
         escribir(ruta, salida)
         resultados = [s["resultado"] for p in salida["periodos"].values() for s in p.values()]
         return 0 if resultados and all(r == "conciliado" for r in resultados) else 2

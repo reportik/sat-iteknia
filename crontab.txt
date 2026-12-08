@@ -17,5 +17,11 @@ SAT_PASSWORD_FILE=/etc/sat-iteknia-credenciales/clave.txt
 # 08:30 - Auditar Hoy - 4 sin correo y enviar el reporte diario; mantener el reporte incluso si falla la auditoría
 30 8 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /bin/bash -c 'cd /var/www/sat-iteknia && umask 077 && FECHA=$(TZ=America/Mexico_City date -d "1 day ago" +\%Y-\%m-\%d) && CUATRO=$(TZ=America/Mexico_City date -d "4 days ago" +\%Y-\%m-\%d) && set -a && source /etc/sat-iteknia-credenciales/smtp.env && set +a && rm -f datos/ultima-comparacion-4d.json && timeout -k 15s 25m .venv/bin/python auditar_4dias.py --fecha "$CUATRO" --no-email; .venv/bin/python enviar_reporte.py --fecha "$FECHA" --auditoria' >> /var/log/sat-iteknia.log 2>&1
 
-# 10:00, 14:00, 16:00 - Seguimiento diurno, extracción al NAS y actualización JSON del chat
-0 10,14,16 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /bin/bash -c 'cd /var/www/sat-iteknia && umask 077 && AYER=$(TZ=America/Mexico_City date -d "2 days ago" +\%Y-\%m-\%d) && HOY=$(TZ=America/Mexico_City date -d "1 day ago" +\%Y-\%m-\%d) && timeout -k 15s 40m .venv/bin/python sat_cli.py seguir && .venv/bin/python extraer_xml_nas.py --fecha "$AYER" && .venv/bin/python extraer_xml_nas.py --fecha "$HOY" && .venv/bin/python sat_cli.py reporte --desde "$HOY" --hasta "$HOY" --salida datos/reporte-marisol.json' >> /var/log/sat-iteknia.log 2>&1
+# 10:00 y 16:00 - Seguimiento diurno, extracción al NAS y actualización JSON sin correo
+0 10,16 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /bin/bash -c 'cd /var/www/sat-iteknia && umask 077 && AYER=$(TZ=America/Mexico_City date -d "2 days ago" +\%Y-\%m-\%d) && HOY=$(TZ=America/Mexico_City date -d "1 day ago" +\%Y-\%m-\%d) && timeout -k 15s 40m .venv/bin/python sat_cli.py seguir && .venv/bin/python extraer_xml_nas.py --fecha "$AYER" && .venv/bin/python extraer_xml_nas.py --fecha "$HOY" && .venv/bin/python sat_cli.py reporte --desde "$HOY" --hasta "$HOY" --salida datos/reporte-marisol.json' >> /var/log/sat-iteknia.log 2>&1
+
+# 14:00 - Seguimiento y reenvío diario SOLO si por la mañana existía XML pendiente para esta fecha
+0 14 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /var/www/sat-iteknia/cron_reporte_14.sh >> /var/log/sat-iteknia.log 2>&1
+
+# 16:30 - Revalidar solo si existe una auditoría pendiente para Hoy - 4
+30 16 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /var/www/sat-iteknia/cron_revalidar_1630.sh >> /var/log/sat-iteknia.log 2>&1
