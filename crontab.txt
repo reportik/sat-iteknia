@@ -25,3 +25,4 @@ SAT_PASSWORD_FILE=/etc/sat-iteknia-credenciales/clave.txt
 
 # 16:30 - Revalidar solo si existe una auditoría pendiente para Hoy - 4
 30 16 * * * /usr/bin/flock -n /tmp/sat-iteknia.lock /var/www/sat-iteknia/cron_revalidar_1630.sh >> /var/log/sat-iteknia.log 2>&1
+# Fin
