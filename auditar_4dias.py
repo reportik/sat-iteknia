@@ -25,6 +25,7 @@ ZONA = ZoneInfo("America/Mexico_City")
 PUNTO_MONTAJE = Path("/mnt/nas-contabilidad")
 DESTINO_ITEKNIA = PUNTO_MONTAJE / "DESCARGAS" / "ITEKNIA"
 FECHA_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+PENDIENTE_PATH = Path("datos/auditoria-4d-pendiente.json")
 
 
 def extraer_fecha_bytes(contenido: bytes) -> tuple[str, str, str] | None:
@@ -141,6 +142,65 @@ def _preparar_directorio_temp(ruta: Path) -> None:
     os.chmod(ruta, 0o700)
 
 
+def registrar_pendiente(fecha_str: str, motivos: list[str], detalle_lados: dict[str, dict], r_seg_codigo: int | None) -> None:
+    estado = {
+        "fecha_auditada": fecha_str,
+        "detectado_en": datetime.now(ZONA).isoformat(),
+        "motivo": motivos,
+        "seguir_codigo_2": r_seg_codigo == 2,
+        "flujos": detalle_lados,
+    }
+    PENDIENTE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PENDIENTE_PATH.write_text(
+        json.dumps(estado, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(PENDIENTE_PATH, 0o600)
+    print(
+        f"PENDIENTE 16:30: {fecha_str}; motivo={','.join(motivos)}; "
+        "se revalidará si existe descarga real.",
+        file=sys.stderr,
+    )
+
+
+def limpiar_pendiente(fecha_str: str) -> None:
+    if not PENDIENTE_PATH.exists():
+        return
+    try:
+        estado = json.loads(PENDIENTE_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        PENDIENTE_PATH.unlink(missing_ok=True)
+        print("PENDIENTE: se limpió un archivo inválido previo.", file=sys.stderr)
+        return
+    if estado.get("fecha_auditada") == fecha_str:
+        PENDIENTE_PATH.unlink(missing_ok=True)
+        print(f"PENDIENTE resuelto y limpio para {fecha_str}.")
+
+
+def calcular_variacion_real(uuids_sat: set[str], uuids_nas: set[str]) -> tuple[list[str], list[str]]:
+    """Devuelve nuevos y ausentes solo cuando la descarga del SAT contiene XMLs."""
+    if not uuids_sat:
+        return [], []
+    nuevos = sorted(uuids_sat - uuids_nas)
+    ausentes = sorted(uuids_nas - uuids_sat)
+    return nuevos, ausentes
+
+
+def calcular_pendiente(
+    r_seg_codigo: int | None,
+    detalle_lados: dict[str, dict],
+    hay_variacion: bool,
+    revalidando: bool,
+) -> list[str]:
+    """Determina si la corrida debe revalidarse por descarga incompleta."""
+    motivos: list[str] = []
+    if r_seg_codigo == 2:
+        motivos.append("seguir_codigo_2")
+    if any(info["total_sat"] == 0 for info in detalle_lados.values()):
+        motivos.append("sin_xml_sat")
+    return motivos
+
+
 def main() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(
@@ -158,6 +218,11 @@ def main() -> int:
         "--no-email",
         action="store_true",
         help="No envía correo (útil para pruebas)",
+    )
+    parser.add_argument(
+        "--revalidar",
+        action="store_true",
+        help="Indica que esta ejecución es una revalidación de las 16:30",
     )
     args = parser.parse_args()
 
@@ -194,6 +259,7 @@ def main() -> int:
         shutil.rmtree(args.datos_temp, ignore_errors=True)
     _preparar_directorio_temp(args.datos_temp)
 
+    r_seg_codigo: int | None = None
     if not args.sin_descarga:
         r_sol = subprocess.run(
             [
@@ -224,6 +290,7 @@ def main() -> int:
             env=env_sat,
             check=False,
         )
+        r_seg_codigo = r_seg.returncode
         if r_seg.returncode not in (0, 2):
             print(
                 f"ERROR: falló 'seguir' (código {r_seg.returncode}). No se envía correo.",
@@ -247,8 +314,7 @@ def main() -> int:
         uuids_sat = set(xmls_sat.keys())
         uuids_nas, carpeta_dia = obtener_uuids_en_nas(fecha_str, lado_nas)
 
-        nuevos = sorted(uuids_sat - uuids_nas)
-        ausentes_en_sat = sorted(uuids_nas - uuids_sat)
+        nuevos, ausentes_en_sat = calcular_variacion_real(uuids_sat, uuids_nas)
 
         copiados_nas = 0
         if nuevos:
@@ -286,6 +352,36 @@ def main() -> int:
             f"<td>{copiados_nas}</td>"
             "</tr>"
         )
+
+    motivos_pendiente = calcular_pendiente(
+        r_seg_codigo,
+        detalle_lados,
+        hay_variacion,
+        args.revalidar,
+    )
+
+    pendiente = bool(motivos_pendiente)
+    if pendiente:
+        hay_variacion = False
+        detalle_pendiente = json.loads(json.dumps(detalle_lados, ensure_ascii=False))
+        filas_html = []
+        for lado, info in detalle_pendiente.items():
+            info["nuevos_en_sat"] = []
+            info["ausentes_en_sat"] = []
+            filas_html.append(
+                "<tr>"
+                f"<td>{lado.capitalize()}</td>"
+                f"<td>{info['total_sat']}</td>"
+                f"<td>{info['total_nas']}</td>"
+                "<td>0</td><td>0</td>"
+                f"<td>{info['copiados_a_nas']}</td>"
+                "</tr>"
+            )
+        registrar_pendiente(fecha_str, motivos_pendiente, detalle_pendiente, r_seg_codigo)
+        detalle_lados = detalle_pendiente
+    else:
+        print(f"AUDITORÍA resuelta: {fecha_str} sin descarga pendiente.")
+        limpiar_pendiente(fecha_str)
 
     etiqueta_variacion = "CON VARIACION" if hay_variacion else "SIN VARIACION"
     asunto = f"[SAT Iteknia] {etiqueta_variacion} — Comparación 4 días ({fecha_str})"
@@ -344,10 +440,24 @@ def main() -> int:
     )
 
     if not args.no_email:
-        if not enviar_correo_variacion(asunto, html, texto_plano):
-            return 3
-
-    print(f"Auditoría 4 días completada ({etiqueta_variacion}) para {fecha_str}.")
+        if pendiente:
+            print(
+                f"AUDITORÍA pendiente: no se envía correo de variación para {fecha_str}; "
+                "se revalidará a las 16:30.",
+                file=sys.stderr,
+            )
+        elif hay_variacion:
+            if not enviar_correo_variacion(asunto, html, texto_plano):
+                return 3
+            limpiar_pendiente(fecha_str)
+            print(f"Auditoría 4 días completada y correo enviado ({etiqueta_variacion}) para {fecha_str}.")
+        else:
+            limpiar_pendiente(fecha_str)
+            print(f"Auditoría resuelta sin variación para {fecha_str}; no se envía correo.")
+    else:
+        print(f"Auditoría 4 días completada sin envío de correo ({etiqueta_variacion}) para {fecha_str}.")
+        if not pendiente:
+            limpiar_pendiente(fecha_str)
     return 0
 
 
