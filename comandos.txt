@@ -1,0 +1,23 @@
+# 1. Propiedad y permisos base del proyecto
+sudo chown -R soporte-3:soporte-3 /var/www/sat-iteknia
+chmod 0750 /var/www/sat-iteknia
+chmod 0750 /var/www/sat-iteknia/*.py /var/www/sat-iteknia/*.sh
+chmod 0640 /var/www/sat-iteknia/crontab.txt
+
+# 2. Permisos estrictos en datos/ (0700 directorios, 0600 archivos)
+chmod 0700 /var/www/sat-iteknia/datos
+find /var/www/sat-iteknia/datos -type d -exec chmod 0700 {} +
+find /var/www/sat-iteknia/datos -type f -exec chmod 0600 {} +
+
+# 3. Permisos en credenciales (llave y clave en 0600 exigidos por sat_cli.py)
+sudo chown -R soporte-3:soporte-3 /etc/sat-iteknia-credenciales
+chmod 0750 /etc/sat-iteknia-credenciales
+chmod 0600 /etc/sat-iteknia-credenciales/efirma.key /etc/sat-iteknia-credenciales/clave.txt
+chmod 0640 /etc/sat-iteknia-credenciales/efirma.cer /etc/sat-iteknia-credenciales/nas.cred /etc/sat-iteknia-credenciales/smtp.env
+
+# 4. Cargar crontab del usuario soporte-3
+crontab /var/www/sat-iteknia/crontab.txt
+
+# 5. Verificación
+ls -la /var/www/sat-iteknia /var/www/sat-iteknia/datos /etc/sat-iteknia-credenciales
+crontab -l

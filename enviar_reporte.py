@@ -144,7 +144,22 @@ def construir_seccion_variacion(ruta_json: Path) -> tuple[str, str]:
     try:
         auditoria = json.loads(ruta_json.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError) as exc:
-        return f'<p style="color:#a00"><b>No fue posible leer la auditoría:</b> {html.escape(str(exc))}</p>', "CON INCIDENCIA"
+        return (
+            f'<p style="color:#a00"><b>No fue posible leer la auditoría:</b> {html.escape(str(exc))}</p>',
+            "PENDIENTE SAT (REVALIDACIÓN)",
+        )
+
+    resultado = str(auditoria.get("resultado", ""))
+    if resultado.startswith("PENDIENTE"):
+        fecha = html.escape(str(auditoria.get("fecha_auditada", "")))
+        bloque = f"""
+          <hr>
+          <h3>Auditoría 4 días — Pendiente de descarga SAT</h3>
+          <p><b>Fecha auditada:</b> {fecha}</p>
+          <p>El SAT no confirmó paquetes listos en esta consulta. No se borró ni modificó
+          ninguna información de la NAS; el sistema continúa revalidando.</p>
+        """
+        return bloque, "PENDIENTE SAT (REVALIDACIÓN)"
 
     if not auditoria.get("hay_variacion"):
         return "", "SIN VARIACION"
@@ -251,7 +266,10 @@ def main():
     </body></html>
     """
 
-    sufijo = f" — {etiqueta_variacion}" if etiqueta_variacion in ("CON VARIACION", "CON INCIDENCIA") else ""
+    sufijo = f" — {etiqueta_variacion}" if etiqueta_variacion in (
+        "CON VARIACION",
+        "PENDIENTE SAT (REVALIDACIÓN)",
+    ) else ""
     enviar_correo(f"[SAT Iteknia] Conciliación CFDI ({titulo_periodo}){sufijo}", html, salida_xlsx)
     print(f"Reporte enviado correctamente: {salida_xlsx}")
     return 0

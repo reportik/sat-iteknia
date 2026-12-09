@@ -167,7 +167,8 @@ class Control:
     def recuperar(self, clave, folio, reenviar):
         item = self.flujos[clave]
         reparar = item["fase"] == "listo" and not reenviar and folio == item.get("id")
-        if item["fase"] not in {"incierto", "incidencia"} and not reparar:
+        pendiente_404 = item["fase"] == "pendiente" and str(item.get("codigo") or "") == "404"
+        if item["fase"] not in {"incierto", "incidencia"} and not reparar and not pendiente_404:
             raise ValueError("El flujo no requiere recuperación manual")
         if not reenviar:
             folio = identificador(folio)

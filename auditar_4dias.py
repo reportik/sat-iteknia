@@ -11,6 +11,7 @@ import smtplib
 import ssl
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta
@@ -71,6 +72,30 @@ def obtener_uuids_de_zips(
                     encontrados[uid] = (miembro.filename, contenido)
         except zipfile.BadZipFile:
             print(f"ADVERTENCIA: ZIP ilegible {ruta_zip}", file=sys.stderr)
+            continue
+    return encontrados
+
+
+def obtener_uuids_reutilizables(
+    carpeta_paquetes: Path, periodo: str, lado: str
+) -> dict[str, tuple[str, bytes]]:
+    """Reúne XML válidos ya descargados en una carpeta de paquetes SAT."""
+    dir_xml_zips = carpeta_paquetes / periodo / lado / "xml"
+    encontrados: dict[str, tuple[str, bytes]] = {}
+    if not dir_xml_zips.is_dir():
+        return encontrados
+
+    for ruta_zip in sorted(dir_xml_zips.rglob("*.zip")):
+        try:
+            with zipfile.ZipFile(ruta_zip, "r") as zf:
+                for miembro in zf.infolist():
+                    if miembro.is_dir() or not miembro.filename.lower().endswith(".xml"):
+                        continue
+                    contenido = zf.read(miembro.filename)
+                    uid = uuid_xml(contenido).upper()
+                    if uid:
+                        encontrados[uid] = (miembro.filename, contenido)
+        except (zipfile.BadZipFile, OSError):
             continue
     return encontrados
 
@@ -177,6 +202,28 @@ def limpiar_pendiente(fecha_str: str) -> None:
         print(f"PENDIENTE resuelto y limpio para {fecha_str}.")
 
 
+def depurar_pendiente_fuera_ventana(hoy: object) -> None:
+    """Elimina pendientes anteriores a Hoy-4 o posteriores al ciclo vigente."""
+    if not PENDIENTE_PATH.exists():
+        return
+    try:
+        estado = json.loads(PENDIENTE_PATH.read_text(encoding="utf-8"))
+        pendiente = datetime.strptime(str(estado.get("fecha_auditada", "")), "%Y-%m-%d").date()
+    except (json.JSONDecodeError, OSError, ValueError, TypeError):
+        PENDIENTE_PATH.unlink(missing_ok=True)
+        print("PENDIENTE: se limpió un registro inválido previo.", file=sys.stderr)
+        return
+
+    hoy_fecha = hoy if hasattr(hoy, "isoformat") else datetime.strptime(str(hoy), "%Y-%m-%d").date()
+    limite = hoy_fecha - timedelta(days=4)
+    if pendiente < limite or pendiente > hoy_fecha:
+        PENDIENTE_PATH.unlink(missing_ok=True)
+        print(
+            f"PENDIENTE huérfano limpiado: {pendiente} quedó fuera de la ventana ({limite} a {hoy_fecha}).",
+            file=sys.stderr,
+        )
+
+
 def calcular_variacion_real(uuids_sat: set[str], uuids_nas: set[str]) -> tuple[list[str], list[str]]:
     """Devuelve nuevos y ausentes solo cuando la descarga del SAT contiene XMLs."""
     if not uuids_sat:
@@ -194,9 +241,10 @@ def calcular_pendiente(
 ) -> list[str]:
     """Determina si la corrida debe revalidarse por descarga incompleta."""
     motivos: list[str] = []
+    sin_xml = any(info["total_sat"] == 0 for info in detalle_lados.values())
     if r_seg_codigo == 2:
         motivos.append("seguir_codigo_2")
-    if any(info["total_sat"] == 0 for info in detalle_lados.values()):
+    if sin_xml:
         motivos.append("sin_xml_sat")
     return motivos
 
@@ -247,6 +295,8 @@ def main() -> int:
     periodo = f"{fecha_str}_{fecha_str}"
 
     base_dir = Path(__file__).resolve().parent
+    depurar_pendiente_fuera_ventana(datetime.now(ZONA).date())
+
     python_bin = base_dir / ".venv" / "bin" / "python"
     cli_bin = base_dir / "sat_cli.py"
 
@@ -255,11 +305,6 @@ def main() -> int:
     env_sat.setdefault("SAT_KEY_FILE", "/etc/sat-iteknia-credenciales/efirma.key")
     env_sat.setdefault("SAT_PASSWORD_FILE", "/etc/sat-iteknia-credenciales/clave.txt")
 
-    if not args.sin_descarga and args.datos_temp.exists():
-        shutil.rmtree(args.datos_temp, ignore_errors=True)
-    _preparar_directorio_temp(args.datos_temp)
-
-    r_seg_codigo: int | None = None
     if not args.sin_descarga:
         r_sol = subprocess.run(
             [
@@ -297,10 +342,36 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        if r_seg.returncode == 2:
+
+        xml_faltante = any(
+            not obtener_uuids_reutilizables(args.datos_temp / "paquetes", periodo, lado)
+            for lado in ("emitidos", "recibidos")
+        )
+        if r_seg.returncode == 2 or xml_faltante:
+            espera = int(os.environ.get("AUDITAR_SEGUNDO_SEGUIR_ESPERA", "30"))
+            espera = max(5, min(espera, 120))
             print(
-                "ADVERTENCIA: 'seguir' terminó con código 2 (algún flujo sigue pendiente/en cola); "
-                "se comparará con lo descargado hasta ahora.",
+                f"Revalidación corta: esperando {espera}s antes de un segundo 'seguir'.",
+                file=sys.stderr,
+            )
+            time.sleep(espera)
+            r_seg_2 = subprocess.run(
+                [str(python_bin), str(cli_bin), "--datos", str(args.datos_temp), "seguir"],
+                cwd=str(base_dir),
+                env=env_sat,
+                check=False,
+            )
+            r_seg_codigo = r_seg_2.returncode
+            if r_seg_2.returncode not in (0, 2):
+                print(
+                    f"ERROR: falló el segundo 'seguir' (código {r_seg_2.returncode}).",
+                    file=sys.stderr,
+                )
+                return 2
+        if r_seg_codigo == 2:
+            print(
+                "ADVERTENCIA: el último 'seguir' dejó algún flujo pendiente/en cola; "
+                "se usará la base disponible sin tocar datos ajenos.",
                 file=sys.stderr,
             )
 
@@ -310,9 +381,9 @@ def main() -> int:
     hay_variacion = False
 
     for lado_sat, lado_nas in mapa_lados.items():
-        xmls_sat = obtener_uuids_de_zips(args.datos_temp / "paquetes", periodo, lado_sat)
-        uuids_sat = set(xmls_sat.keys())
+        xmls_sat = obtener_uuids_reutilizables(args.datos_temp / "paquetes", periodo, lado_sat)
         uuids_nas, carpeta_dia = obtener_uuids_en_nas(fecha_str, lado_nas)
+        uuids_sat = set(xmls_sat.keys())
 
         nuevos, ausentes_en_sat = calcular_variacion_real(uuids_sat, uuids_nas)
 
@@ -428,7 +499,7 @@ def main() -> int:
             {
                 "fecha_auditada": fecha_str,
                 "generado": generado_en,
-                "resultado": etiqueta_variacion,
+                "resultado": "PENDIENTE SAT (REVALIDACIÓN)" if pendiente else etiqueta_variacion,
                 "hay_variacion": hay_variacion,
                 "flujos": detalle_lados,
             },
@@ -442,17 +513,19 @@ def main() -> int:
     if not args.no_email:
         if pendiente:
             if args.revalidar:
-                etiqueta_variacion = "CON INCIDENCIA"
-                asunto = f"[SAT Iteknia] {etiqueta_variacion} — Revalidación 16:30 ({fecha_str})"
+                etiqueta_variacion = "PENDIENTE SAT (REVALIDACIÓN)"
+                asunto = f"[SAT Iteknia] PENDIENTE DE DESCARGA SAT (REVALIDACIÓN) — {fecha_str}"
                 html = f"""
                 <html><body style="font-family: Arial, sans-serif; color: #222;">
-                  <h3>Revalidación de Variaciones (4 días) — CON INCIDENCIA</h3>
+                  <h3>Pendiente de descarga SAT — Revalidación 16:30</h3>
                   <p><b>Fecha auditada:</b> {fecha_str}<br><b>Generado:</b> {generado_en}</p>
-                  <p>La descarga/reconciliación sigue pendiente. Los ceros mostrados no significan
-                  que se haya confirmado la ausencia de comprobantes.</p>
+                  <p>El SAT todavía no entregó paquetes listos en esta consulta.</p>
                 </body></html>
                 """
-                texto_plano = f"Revalidación 16:30 pendiente para {fecha_str}. No se confirma variación ni cero comprobantes."
+                texto_plano = (
+                    f"PENDIENTE DE DESCARGA SAT (REVALIDACIÓN) para {fecha_str}. "
+                    "El SAT todavía no entregó paquetes listos en esta consulta."
+                )
                 if not enviar_correo_variacion(asunto, html, texto_plano):
                     return 3
             print(
