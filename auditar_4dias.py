@@ -233,13 +233,65 @@ def calcular_variacion_real(uuids_sat: set[str], uuids_nas: set[str]) -> tuple[l
     return nuevos, ausentes
 
 
+def filtrar_flujos_fecha(datos_temp: Path, fecha_str: str) -> dict[str, dict]:
+    """Devuelve únicamente los flujos XML y meta cuyo período sea fecha_str."""
+    estado_path = datos_temp / "estado.json"
+    if not estado_path.is_file():
+        return {}
+    try:
+        estado = json.loads(estado_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+    prefijo = f"{fecha_str}_{fecha_str}/"
+    flujos: dict[str, dict] = {}
+    for clave, item in (estado.get("flujos") or {}).items():
+        propio_por_clave = isinstance(clave, str) and clave.startswith(prefijo)
+        propio_por_rango = item.get("inicio") == fecha_str and item.get("fin") == fecha_str
+        if propio_por_clave or propio_por_rango:
+            flujos[str(clave)] = item
+    return flujos
+
+
+def analizar_flujos_fecha(
+    flujos: dict[str, dict],
+    estado_disponible: bool,
+    correspondia_consultarlos: bool,
+) -> list[str]:
+    """Convierte el estado real de fecha_str en motivos fieles de pendiente."""
+    if not flujos:
+        if estado_disponible and correspondia_consultarlos:
+            return ["flujos_no_existentes_fecha"]
+        return []
+
+    motivos: list[str] = []
+    for clave, item in sorted(flujos.items()):
+        fase = str(item.get("fase") or "desconocida")
+        codigo = str(item.get("codigo") or item.get("codigo_solicitud") or "")
+        if fase in {"pendiente", "descarga"}:
+            motivos.append(f"{fase}:{clave}" + (f":codigo_{codigo}" if codigo else ""))
+        elif fase in {"nuevo", "incierto", "incidencia"}:
+            motivo = f"{fase}:{clave}"
+            if codigo:
+                motivo += f":codigo_{codigo}"
+            motivos.append(motivo)
+    return sorted(set(motivos))
+
+
 def calcular_pendiente(
     r_seg_codigo: int | None,
     detalle_lados: dict[str, dict],
     hay_variacion: bool,
     revalidando: bool,
+    flujos_fecha: dict[str, dict] | None = None,
+    estado_disponible: bool = False,
+    correspondia_consultarlos: bool = False,
 ) -> list[str]:
-    """Determina si todavía puede llegar descarga nueva del SAT."""
+    """Determina pendiente usando el estado propio de fecha_str, no fechas ajenas."""
+    if flujos_fecha is not None:
+        return analizar_flujos_fecha(flujos_fecha, estado_disponible, correspondia_consultarlos)
+
+    # Compatibilidad de llamadas directas/pruebas sin estado.json.
     motivos: list[str] = []
     if r_seg_codigo == 2:
         motivos.append("seguir_codigo_2")
@@ -251,10 +303,30 @@ def calcular_pendiente(
 
 def explicar_motivos_pendiente(motivos: list[str]) -> str:
     traducciones = {
-        "seguir_codigo_2": "SAT dejó alguno de los flujos pendiente/en cola",
+        "seguir_codigo_2": "el seguimiento global dejó la descarga incompleta",
+        "flujos_no_existentes_fecha": "no existen todavía los flujos de esta fecha en estado.json",
         "descarga_incompleta": "la descarga todavía está incompleta",
     }
-    return "; ".join(traducciones.get(m, m) for m in motivos) if motivos else ""
+    explicaciones: list[str] = []
+    for motivo in motivos:
+        if motivo in traducciones:
+            explicaciones.append(traducciones[motivo])
+            continue
+        fase, clave, *resto = motivo.split(":", 2)
+        codigo = f" ({resto[0].replace('codigo_', 'código ')} )" if resto else ""
+        nombre = clave.replace("/emitidos/xml", " EMITIDOS XML")
+        nombre = nombre.replace("/emitidos/meta", " EMITIDOS METADATA")
+        nombre = nombre.replace("/recibidos/xml", " RECIBIDOS XML")
+        nombre = nombre.replace("/recibidos/meta", " RECIBIDOS METADATA")
+        nombres_fase = {
+            "pendiente": "flujo pendiente en el SAT",
+            "descarga": "paquete propio en descarga",
+            "nuevo": "flujo aún sin solicitar",
+            "incierto": "no fue confirmada la solicitud propia",
+            "incidencia": "hubo una incidencia en el flujo propio",
+        }
+        explicaciones.append(f"{nombres_fase.get(fase, 'estado propio desconocido')} — {nombre}{codigo}")
+    return "; ".join(explicaciones)
 
 
 def construir_resumen_simple(fecha_str: str, detalle_lados: dict[str, dict], motivos: list[str], revalidando: bool) -> tuple[str, str]:
@@ -323,7 +395,7 @@ def construir_resumen_simple(fecha_str: str, detalle_lados: dict[str, dict], mot
     return "\n".join(html_lineas), texto
 
 
-def _main_legacy() -> int:
+def _main_legacy2() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(
         description="Compara descarga temporal de Hoy-4 contra NAS y envía correo diario."
@@ -498,14 +570,20 @@ def _main_legacy() -> int:
             "</tr>"
         )
 
-    motivos_pendiente = calcular_pendiente(
+    estado_temp_path = args.datos_temp / "estado.json"
+    estado_disponible = estado_temp_path.is_file()
+    flujos_fecha = filtrar_flujos_fecha(args.datos_temp, fecha_str)
+    correspondia_consultarlos = (not args.sin_descarga) or args.revalidar
+    motivos = calcular_pendiente(
         r_seg_codigo,
         detalle_lados,
-        hay_variacion,
+        any(d["copiados_a_nas"] for d in detalle_lados.values()),
         args.revalidar,
+        flujos_fecha=flujos_fecha,
+        estado_disponible=estado_disponible,
+        correspondia_consultarlos=correspondia_consultarlos,
     )
-
-    pendiente = bool(motivos_pendiente)
+    pendiente = bool(motivos)
     if pendiente:
         hay_variacion = False
         detalle_pendiente = json.loads(json.dumps(detalle_lados, ensure_ascii=False))
@@ -522,7 +600,7 @@ def _main_legacy() -> int:
                 f"<td>{info['copiados_a_nas']}</td>"
                 "</tr>"
             )
-        registrar_pendiente(fecha_str, motivos_pendiente, detalle_pendiente, r_seg_codigo)
+        registrar_pendiente(fecha_str, [], detalle_pendiente, r_seg_codigo)
         detalle_lados = detalle_pendiente
     else:
         print(f"AUDITORÍA resuelta: {fecha_str} sin descarga pendiente.")
@@ -640,7 +718,7 @@ def main() -> int:
     parser.add_argument("--fecha", help="Fecha YYYY-MM-DD (default: Hoy - 4 días)")
     parser.add_argument("--datos-temp", type=Path, default=Path("datos/auditoria_4d_temp"))
     parser.add_argument("--salida-json", type=Path, default=Path("datos/ultima-comparacion-4d.json"))
-    parser.add_argument("--sin-descarga", action="store_true", help="No solicitar; sí ejecutar seguir sobre lo ya descargado")
+    parser.add_argument("--sin-descarga", action="store_true", help="No solicitar; evalúa lo ya descargado")
     parser.add_argument("--no-email", action="store_true", help="No enviar correo")
     parser.add_argument("--revalidar", action="store_true", help="Revalidar y enviar el resumen de las 16:30")
     args = parser.parse_args()
@@ -669,7 +747,6 @@ def main() -> int:
     env_sat.setdefault("SAT_PASSWORD_FILE", "/etc/sat-iteknia-credenciales/clave.txt")
 
     r_seg_codigo: int | None = None
-
     if not args.sin_descarga:
         r_sol = subprocess.run([
             str(python_bin), str(cli_bin), "--datos", str(args.datos_temp), "solicitar",
@@ -679,14 +756,13 @@ def main() -> int:
             print(f"ERROR: falló 'solicitar' (código {r_sol.returncode}). No se copia nada a la NAS.", file=sys.stderr)
             return 2
 
-    if not args.sin_descarga or args.sin_descarga or args.revalidar:
-        r_seg = subprocess.run([
-            str(python_bin), str(cli_bin), "--datos", str(args.datos_temp), "seguir"
-        ], cwd=str(base_dir), env=env_sat, check=False)
-        r_seg_codigo = r_seg.returncode
-        if r_seg.returncode not in (0, 2):
-            print(f"ERROR: falló 'seguir' (código {r_seg.returncode}).", file=sys.stderr)
-            return 2
+    r_seg = subprocess.run([
+        str(python_bin), str(cli_bin), "--datos", str(args.datos_temp), "seguir"
+    ], cwd=str(base_dir), env=env_sat, check=False)
+    r_seg_codigo = r_seg.returncode
+    if r_seg.returncode not in (0, 2):
+        print(f"ERROR: falló 'seguir' (código {r_seg.returncode}).", file=sys.stderr)
+        return 2
 
     detalle_lados: dict[str, dict] = {}
     for lado_sat in ("emitidos", "recibidos"):
@@ -703,8 +779,7 @@ def main() -> int:
                 if extraer_fecha_bytes(contenido) != tuple(fecha_str.split("-")):
                     print(f"ADVERTENCIA: XML descartado por fecha distinta: {uid}", file=sys.stderr)
                     continue
-                uid_real = uuid_xml(contenido).upper()
-                if uid_real != uid:
+                if uuid_xml(contenido).upper() != uid:
                     print(f"ADVERTENCIA: UUID inconsistente, XML descartado: {uid}", file=sys.stderr)
                     continue
 
@@ -712,12 +787,13 @@ def main() -> int:
                 if not nombre or nombre in (".", ".."):
                     nombre = f"{uid}.xml"
                 destino = carpeta_dia / nombre
-                if destino.exists():
+                if destino.exists() and destino.stat().st_size > 0:
                     continue
-                temp_dest = carpeta_dia / f".{nombre}.tmp"
-                temp_dest.write_bytes(contenido)
-                os.chmod(temp_dest, 0o600)
-                os.replace(temp_dest, destino)
+
+                temporal = carpeta_dia / f".{nombre}.tmp"
+                temporal.write_bytes(contenido)
+                os.chmod(temporal, 0o600)
+                os.replace(temporal, destino)
                 copiados.append(uid)
 
         uuids_nas_final, _ = obtener_uuids_en_nas(fecha_str, lado_sat.upper())
@@ -730,8 +806,21 @@ def main() -> int:
             "copiados_a_nas": copiados,
         }
 
-    motivos = calcular_pendiente(r_seg_codigo, detalle_lados, any(d["copiados_a_nas"] for d in detalle_lados.values()), args.revalidar)
+    estado_temp_path = args.datos_temp / "estado.json"
+    estado_disponible = estado_temp_path.is_file()
+    flujos_fecha = filtrar_flujos_fecha(args.datos_temp, fecha_str)
+    correspondia_consultarlos = (not args.sin_descarga) or args.revalidar
+    motivos = calcular_pendiente(
+        r_seg_codigo,
+        detalle_lados,
+        any(d["copiados_a_nas"] for d in detalle_lados.values()),
+        args.revalidar,
+        flujos_fecha=flujos_fecha,
+        estado_disponible=estado_disponible,
+        correspondia_consultarlos=correspondia_consultarlos,
+    )
     pendiente = bool(motivos)
+
     if pendiente:
         registrar_pendiente(fecha_str, motivos, detalle_lados, r_seg_codigo)
     else:
@@ -748,8 +837,19 @@ def main() -> int:
         "generado": generado_en,
         "resultado": "PENDIENTE SAT (REVALIDACIÓN)" if pendiente else etiqueta,
         "hay_variacion": hay_variacion,
-        "seguir_codigo_2": r_seg_codigo == 2,
+        "seguimiento_global_codigo": r_seg_codigo,
+        "seguir_codigo_2_propio_fecha": any(m.startswith(("pendiente:", "descarga:", "incierto:", "incidencia:")) for m in motivos),
         "motivos": motivos,
+        "flujos_fecha": {
+            clave: {
+                "fase": item.get("fase"),
+                "codigo": item.get("codigo"),
+                "codigo_solicitud": item.get("codigo_solicitud"),
+                "lado": item.get("lado"),
+                "tipo": item.get("tipo"),
+            }
+            for clave, item in sorted(flujos_fecha.items())
+        },
         "flujos": detalle_lados,
     }
     args.salida_json.write_text(json.dumps(resultado, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
