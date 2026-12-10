@@ -239,17 +239,91 @@ def calcular_pendiente(
     hay_variacion: bool,
     revalidando: bool,
 ) -> list[str]:
-    """Determina si la corrida debe revalidarse por descarga incompleta."""
+    """Determina si todavía puede llegar descarga nueva del SAT."""
     motivos: list[str] = []
-    sin_xml = any(info["total_sat"] == 0 for info in detalle_lados.values())
     if r_seg_codigo == 2:
         motivos.append("seguir_codigo_2")
-    if sin_xml:
-        motivos.append("sin_xml_sat")
+
+    # Un flujo con 0 comprobantes no es error por sí mismo. Puede ser un día
+    # legítimamente vacío mientras el otro flujo sí tiene XML descargados.
     return motivos
 
 
-def main() -> int:
+def explicar_motivos_pendiente(motivos: list[str]) -> str:
+    traducciones = {
+        "seguir_codigo_2": "SAT dejó alguno de los flujos pendiente/en cola",
+        "descarga_incompleta": "la descarga todavía está incompleta",
+    }
+    return "; ".join(traducciones.get(m, m) for m in motivos) if motivos else ""
+
+
+def construir_resumen_simple(fecha_str: str, detalle_lados: dict[str, dict], motivos: list[str], revalidando: bool) -> tuple[str, str]:
+    lineas = [f"Auditoría 4 días — {fecha_str}"]
+    if revalidando:
+        lineas.append("Revalidación 16:30")
+
+    hay_variacion = False
+    for lado_sat in ("emitidos", "recibidos"):
+        info = detalle_lados[lado_sat]
+        nombre = lado_sat.upper()
+        nuevos = len(info["copiados_a_nas"])
+        if nuevos > 0:
+            hay_variacion = True
+            lineas.append(f"{nombre}: CON VARIACION: {nuevos} NUEVOS")
+        else:
+            lineas.append(f"{nombre}: SIN VARIACION")
+        lineas.append(f"NAS: {info['total_nas_final']}")
+        lineas.append(f"TOTAL: {info['total_nas_final']}")
+
+    if motivos:
+        lineas.append("")
+        lineas.append("PENDIENTE SAT:")
+        lineas.append(f"{explicar_motivos_pendiente(motivos)}. El total todavía puede cambiar.")
+
+    ausentes_emitidos = detalle_lados["emitidos"]["ausentes_en_sat"]
+    ausentes_recibidos = detalle_lados["recibidos"]["ausentes_en_sat"]
+    lineas.append("")
+    lineas.append("LOS SIGUIENTES XML YA NO APARECIERON EN SAT")
+    lineas.append("EMITIDOS:")
+    lineas.extend(f"- {uid}" for uid in ausentes_emitidos)
+    if not ausentes_emitidos:
+        lineas.append("- Ninguno")
+    lineas.append("RECIBIDOS:")
+    lineas.extend(f"- {uid}" for uid in ausentes_recibidos)
+    if not ausentes_recibidos:
+        lineas.append("- Ninguno")
+    if ausentes_emitidos or ausentes_recibidos:
+        lineas.append("Nota: conviene verificar estos UUIDs antes de asumir cancelación.")
+
+    texto = "\n".join(lineas)
+
+    html_lineas = [f"<h3>Auditoría 4 días — {html_escape(fecha_str)}</h3>"]
+    if revalidando:
+        html_lineas.append("<p><b>Revalidación 16:30</b></p>")
+    for lado_sat in ("emitidos", "recibidos"):
+        info = detalle_lados[lado_sat]
+        nombre = lado_sat.upper()
+        nuevos = len(info["copiados_a_nas"])
+        estado = f"CON VARIACION: {nuevos} NUEVOS" if nuevos > 0 else "SIN VARIACION"
+        html_lineas.append(
+            f"<p><b>{nombre}</b><br>NAS: {info['total_nas_final']}<br>"
+            f"{estado}<br>TOTAL: {info['total_nas_final']}</p>"
+        )
+    if motivos:
+        html_lineas.append(
+            f"<p><b>PENDIENTE SAT</b><br>{html_escape(explicar_motivos_pendiente(motivos))}. "
+            "El total todavía puede cambiar. Los XML que ya llegaron siguen incluidos arriba.</p>"
+        )
+    html_lineas.append("<h4>LOS SIGUIENTES XML YA NO APARECIERON EN SAT</h4>")
+    html_lineas.append("<p><b>EMITIDOS:</b><br>" + ("<br>".join(html_escape(u) for u in ausentes_emitidos) if ausentes_emitidos else "Ninguno") + "</p>")
+    html_lineas.append("<p><b>RECIBIDOS:</b><br>" + ("<br>".join(html_escape(u) for u in ausentes_recibidos) if ausentes_recibidos else "Ninguno") + "</p>")
+    if ausentes_emitidos or ausentes_recibidos:
+        html_lineas.append("<p>Conviene verificar estos UUIDs antes de asumir cancelación.</p>")
+
+    return "\n".join(html_lineas), texto
+
+
+def _main_legacy() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(
         description="Compara descarga temporal de Hoy-4 contra NAS y envía correo diario."
@@ -557,6 +631,145 @@ def main() -> int:
         print(f"Auditoría 4 días completada sin envío de correo ({etiqueta_variacion}) para {fecha_str}.")
         if not pendiente:
             limpiar_pendiente(fecha_str)
+    return 0
+
+
+def main() -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Compara Hoy-4 descargado temporalmente contra la NAS.")
+    parser.add_argument("--fecha", help="Fecha YYYY-MM-DD (default: Hoy - 4 días)")
+    parser.add_argument("--datos-temp", type=Path, default=Path("datos/auditoria_4d_temp"))
+    parser.add_argument("--salida-json", type=Path, default=Path("datos/ultima-comparacion-4d.json"))
+    parser.add_argument("--sin-descarga", action="store_true", help="No solicitar; sí ejecutar seguir sobre lo ya descargado")
+    parser.add_argument("--no-email", action="store_true", help="No enviar correo")
+    parser.add_argument("--revalidar", action="store_true", help="Revalidar y enviar el resumen de las 16:30")
+    args = parser.parse_args()
+
+    if not args.no_email:
+        faltantes = [k for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASS", "SMTP_TO") if k not in os.environ]
+        if faltantes:
+            print(f"ERROR: faltan variables SMTP: {faltantes}", file=sys.stderr)
+            return 1
+
+    if not os.path.ismount(PUNTO_MONTAJE) or not DESTINO_ITEKNIA.is_dir():
+        print("ERROR: NAS no montada o ruta destino inexistente.", file=sys.stderr)
+        return 1
+
+    fecha_obj = datetime.strptime(args.fecha, "%Y-%m-%d").date() if args.fecha else datetime.now(ZONA).date() - timedelta(days=4)
+    fecha_str = fecha_obj.isoformat()
+    periodo = f"{fecha_str}_{fecha_str}"
+
+    base_dir = Path(__file__).resolve().parent
+    depurar_pendiente_fuera_ventana(datetime.now(ZONA).date())
+    python_bin = base_dir / ".venv" / "bin" / "python"
+    cli_bin = base_dir / "sat_cli.py"
+    env_sat = os.environ.copy()
+    env_sat.setdefault("SAT_CERT_FILE", "/etc/sat-iteknia-credenciales/efirma.cer")
+    env_sat.setdefault("SAT_KEY_FILE", "/etc/sat-iteknia-credenciales/efirma.key")
+    env_sat.setdefault("SAT_PASSWORD_FILE", "/etc/sat-iteknia-credenciales/clave.txt")
+
+    r_seg_codigo: int | None = None
+
+    if not args.sin_descarga:
+        r_sol = subprocess.run([
+            str(python_bin), str(cli_bin), "--datos", str(args.datos_temp), "solicitar",
+            "--desde", fecha_str, "--hasta", fecha_str,
+        ], cwd=str(base_dir), env=env_sat, check=False)
+        if r_sol.returncode not in (0, 2):
+            print(f"ERROR: falló 'solicitar' (código {r_sol.returncode}). No se copia nada a la NAS.", file=sys.stderr)
+            return 2
+
+    if not args.sin_descarga or args.sin_descarga or args.revalidar:
+        r_seg = subprocess.run([
+            str(python_bin), str(cli_bin), "--datos", str(args.datos_temp), "seguir"
+        ], cwd=str(base_dir), env=env_sat, check=False)
+        r_seg_codigo = r_seg.returncode
+        if r_seg.returncode not in (0, 2):
+            print(f"ERROR: falló 'seguir' (código {r_seg.returncode}).", file=sys.stderr)
+            return 2
+
+    detalle_lados: dict[str, dict] = {}
+    for lado_sat in ("emitidos", "recibidos"):
+        xmls_sat = obtener_uuids_reutilizables(args.datos_temp / "paquetes", periodo, lado_sat)
+        uuids_nas, carpeta_dia = obtener_uuids_en_nas(fecha_str, lado_sat.upper())
+        nuevos, ausentes = calcular_variacion_real(set(xmls_sat), uuids_nas)
+
+        copiados: list[str] = []
+        if nuevos:
+            carpeta_dia.mkdir(parents=True, exist_ok=True)
+            os.chmod(carpeta_dia, 0o700)
+            for uid in nuevos:
+                nombre_original, contenido = xmls_sat[uid]
+                if extraer_fecha_bytes(contenido) != tuple(fecha_str.split("-")):
+                    print(f"ADVERTENCIA: XML descartado por fecha distinta: {uid}", file=sys.stderr)
+                    continue
+                uid_real = uuid_xml(contenido).upper()
+                if uid_real != uid:
+                    print(f"ADVERTENCIA: UUID inconsistente, XML descartado: {uid}", file=sys.stderr)
+                    continue
+
+                nombre = Path(nombre_original).name
+                if not nombre or nombre in (".", ".."):
+                    nombre = f"{uid}.xml"
+                destino = carpeta_dia / nombre
+                if destino.exists():
+                    continue
+                temp_dest = carpeta_dia / f".{nombre}.tmp"
+                temp_dest.write_bytes(contenido)
+                os.chmod(temp_dest, 0o600)
+                os.replace(temp_dest, destino)
+                copiados.append(uid)
+
+        uuids_nas_final, _ = obtener_uuids_en_nas(fecha_str, lado_sat.upper())
+        detalle_lados[lado_sat] = {
+            "total_sat": len(xmls_sat),
+            "total_nas": len(uuids_nas),
+            "total_nas_final": len(uuids_nas_final),
+            "nuevos_en_sat": nuevos,
+            "ausentes_en_sat": ausentes,
+            "copiados_a_nas": copiados,
+        }
+
+    motivos = calcular_pendiente(r_seg_codigo, detalle_lados, any(d["copiados_a_nas"] for d in detalle_lados.values()), args.revalidar)
+    pendiente = bool(motivos)
+    if pendiente:
+        registrar_pendiente(fecha_str, motivos, detalle_lados, r_seg_codigo)
+    else:
+        limpiar_pendiente(fecha_str)
+
+    hay_variacion = any(d["copiados_a_nas"] for d in detalle_lados.values())
+    etiqueta = "CON VARIACION" if hay_variacion else "SIN VARIACION"
+    generado_en = datetime.now(ZONA).isoformat()
+    html, texto = construir_resumen_simple(fecha_str, detalle_lados, motivos, args.revalidar)
+
+    args.salida_json.parent.mkdir(parents=True, exist_ok=True)
+    resultado = {
+        "fecha_auditada": fecha_str,
+        "generado": generado_en,
+        "resultado": "PENDIENTE SAT (REVALIDACIÓN)" if pendiente else etiqueta,
+        "hay_variacion": hay_variacion,
+        "seguir_codigo_2": r_seg_codigo == 2,
+        "motivos": motivos,
+        "flujos": detalle_lados,
+    }
+    args.salida_json.write_text(json.dumps(resultado, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(args.salida_json, 0o600)
+
+    if not args.no_email:
+        if args.revalidar:
+            asunto_estado = "PENDIENTE SAT (REVALIDACIÓN)" if pendiente else etiqueta
+            asunto = f"[SAT Iteknia] {asunto_estado} — Revalidación 16:30 ({fecha_str})"
+            if not enviar_correo_variacion(asunto, html, texto):
+                return 3
+        elif hay_variacion:
+            asunto = f"[SAT Iteknia] {etiqueta} — Comparación 4 días ({fecha_str})"
+            if not enviar_correo_variacion(asunto, html, texto):
+                return 3
+
+    if pendiente:
+        print(f"AUDITORÍA pendiente para {fecha_str}: {explicar_motivos_pendiente(motivos)}.", file=sys.stderr)
+    else:
+        print(f"Auditoría 4 días resuelta para {fecha_str}: {etiqueta}.")
     return 0
 
 
