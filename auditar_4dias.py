@@ -354,17 +354,17 @@ def construir_resumen_simple(fecha_str: str, detalle_lados: dict[str, dict], mot
 
     ausentes_emitidos = detalle_lados["emitidos"]["ausentes_en_sat"]
     ausentes_recibidos = detalle_lados["recibidos"]["ausentes_en_sat"]
-    lineas.append("")
-    lineas.append("LOS SIGUIENTES XML YA NO APARECIERON EN SAT")
-    lineas.append("EMITIDOS:")
-    lineas.extend(f"- {uid}" for uid in ausentes_emitidos)
-    if not ausentes_emitidos:
-        lineas.append("- Ninguno")
-    lineas.append("RECIBIDOS:")
-    lineas.extend(f"- {uid}" for uid in ausentes_recibidos)
-    if not ausentes_recibidos:
-        lineas.append("- Ninguno")
     if ausentes_emitidos or ausentes_recibidos:
+        lineas.append("")
+        lineas.append("LOS SIGUIENTES XML YA NO APARECIERON EN SAT")
+        lineas.append("EMITIDOS:")
+        lineas.extend(f"- {uid}" for uid in ausentes_emitidos)
+        if not ausentes_emitidos:
+            lineas.append("- Ninguno")
+        lineas.append("RECIBIDOS:")
+        lineas.extend(f"- {uid}" for uid in ausentes_recibidos)
+        if not ausentes_recibidos:
+            lineas.append("- Ninguno")
         lineas.append("Nota: conviene verificar estos UUIDs antes de asumir cancelación.")
 
     texto = "\n".join(lineas)
@@ -386,10 +386,20 @@ def construir_resumen_simple(fecha_str: str, detalle_lados: dict[str, dict], mot
             f"<p><b>PENDIENTE SAT</b><br>{html_escape(explicar_motivos_pendiente(motivos))}. "
             "El total todavía puede cambiar. Los XML que ya llegaron siguen incluidos arriba.</p>"
         )
-    html_lineas.append("<h4>LOS SIGUIENTES XML YA NO APARECIERON EN SAT</h4>")
-    html_lineas.append("<p><b>EMITIDOS:</b><br>" + ("<br>".join(html_escape(u) for u in ausentes_emitidos) if ausentes_emitidos else "Ninguno") + "</p>")
-    html_lineas.append("<p><b>RECIBIDOS:</b><br>" + ("<br>".join(html_escape(u) for u in ausentes_recibidos) if ausentes_recibidos else "Ninguno") + "</p>")
     if ausentes_emitidos or ausentes_recibidos:
+        html_lineas.append("<h4>LOS SIGUIENTES XML YA NO APARECIERON EN SAT</h4>")
+        filas_ausentes: list[str] = []
+        for lado, uuids in (("EMITIDOS", ausentes_emitidos), ("RECIBIDOS", ausentes_recibidos)):
+            for uid in uuids:
+                filas_ausentes.append(
+                    f"<tr><td>{lado}</td><td><code>{html_escape(uid)}</code></td></tr>"
+                )
+        html_lineas.append(
+            '<table border="1" cellpadding="6" cellspacing="0" '
+            'style="border-collapse: collapse; font-size: 13px;">'
+            "<thead><tr><th>FLUJO</th><th>UUID</th></tr></thead>"
+            f"<tbody>{''.join(filas_ausentes)}</tbody></table>"
+        )
         html_lineas.append("<p>Conviene verificar estos UUIDs antes de asumir cancelación.</p>")
 
     return "\n".join(html_lineas), texto
